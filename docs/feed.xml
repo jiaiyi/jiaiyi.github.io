@@ -5,6 +5,12 @@
   <link>https://jiaiyi.github.io</link>
   <description>Windows 工具链、RAG 检索、向量库与 AI 编码助手的实战踩坑记录。</description>
   <item>
+    <title>模型说「已帮您查到订单」，怎么证明它没编：三层出站校验</title>
+    <link>https://jiaiyi.github.io/posts/agent-output-validation.html</link>
+    <guid>https://jiaiyi.github.io/posts/agent-output-validation.html</guid>
+    <description>电商客服 Agent 最贵的错误不是答得不好，而是答得很像真的。提示词管不住编造，只有把结果和本次工具证据逐条比对才行。</description>
+  </item>
+  <item>
     <title>把 RAG 拆成两张 LangGraph 图：导入 9 节点，查询 10 节点</title>
     <link>https://jiaiyi.github.io/posts/langgraph-two-graphs.html</link>
     <guid>https://jiaiyi.github.io/posts/langgraph-two-graphs.html</guid>

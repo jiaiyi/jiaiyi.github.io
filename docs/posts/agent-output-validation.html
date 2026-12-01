@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模型说「已帮您查到订单」，怎么证明它没编：三层出站校验 · 甲乙的技术笔记</title>
+<meta name="description" content="电商客服 Agent 最贵的错误不是答得不好，而是答得很像真的。提示词管不住编造，只有把结果和本次工具证据逐条比对才行。">
+<meta name="author" content="甲乙的技术笔记">
+<meta name="color-scheme" content="light dark">
+<!-- pygments 在前、style 在后：让 style.css 的变量能覆盖代码块的默认底色 -->
+<link rel="stylesheet" href="/static/pygments.css">
+<link rel="stylesheet" href="/static/style.css">
+<link rel="alternate" type="application/rss+xml" title="RSS" href="/feed.xml">
+<script>
+/* 主题：优先用户选择，否则跟随系统；显式写入 data-theme 让 CSS 只需一种选择器 */
+(function () {
+  var t = null;
+  try { t = localStorage.getItem('theme'); } catch (e) {}
+  if (t !== 'light' && t !== 'dark') {
+    t = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+  document.documentElement.setAttribute('data-theme', t);
+})();
+</script>
+</head>
+<body class="page-post">
+
+<nav class="topnav">
+  <a class="brand" href="/index.html">甲乙的技术笔记</a>
+  <span class="spacer"></span>
+  <a class="nav-link" href="/portfolio.html">作品集</a>
+  <a class="nav-link" href="https://github.com/jiaiyi/agent-skills">Skills</a>
+  <a class="nav-link" href="https://github.com/jiaiyi">GitHub</a>
+  <button id="theme-toggle" class="theme-toggle" type="button"
+          aria-label="切换明暗主题" title="切换明暗主题">
+    <span class="i-sun">☀</span><span class="i-moon">☾</span>
+  </button>
+</nav>
+
+<main>
+
+<article class="post">
+  <a class="back" href="../index.html">← 返回列表</a>
+  <h1>模型说「已帮您查到订单」，怎么证明它没编：三层出站校验</h1>
+  <div class="meta">
+    <time>2026-12-01</time>
+    <span class="sep">·</span>
+    <span class="reading">16 分钟读完</span>
+    <span class="tag">Agent</span><span class="tag">LangChain</span><span class="tag">幻觉</span><span class="tag">客服系统</span><span class="tag">AI</span>
+  </div>
+  <div class="content"><p>做电商客服 Agent，最贵的错误不是「答不上来」，而是<strong>答得特别像真的</strong>：订单号编一个、物流状态编一个、退款金额编一个，格式全对，用户信了，然后去投诉。</p>
+<p>这类错误在提示词层面基本无解。你写「不要编造订单信息」，模型会理解成「尽量不要」，而它自己并不知道哪句是编的——在它的视角里，上下文里出现过的就是「事实」。</p>
+<p>所以真正管用的是<strong>出站校验</strong>：模型生成完，先别发给用户，拿本次运行留下的工具调用记录去逐条对账。对不上就让它重写，重写还不对就降级成「查不到」，绝不把没有依据的内容发出去。</p>
+<p>这是我最近做的电商客服项目（<code>xiaoer</code>）里最值得写的一块。它由两个服务组成：<code>customer-service</code> 管会话、轮次和消息合并，<code>ai-service</code> 管 Agent 执行，一次对话就是一次 <strong>Agent Run</strong>。</p>
+<!--more-->
+
+<h2 id="run">先看一次 Run 的顺序</h2>
+<p>顺序很关键：<strong>先落库拿到 <code>run_id</code>，再执行 Agent</strong>。</p>
+<div class="codehilite"><pre><span></span><code><span class="c1"># AgentRunCoordinator.start_run（简化）</span>
+<span class="n">run</span> <span class="o">=</span> <span class="n">AgentRun</span><span class="p">(</span><span class="n">state</span><span class="o">=</span><span class="n">RUNNING</span><span class="p">,</span> <span class="n">model_name</span><span class="o">=...</span><span class="p">,</span> <span class="n">prompt_version</span><span class="o">=...</span><span class="p">,</span> <span class="n">input_context</span><span class="o">=...</span><span class="p">)</span>
+<span class="n">session</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">run</span><span class="p">)</span>
+<span class="k">await</span> <span class="n">session</span><span class="o">.</span><span class="n">commit</span><span class="p">()</span>          <span class="c1"># 先拿到 run_id</span>
+
+<span class="k">await</span> <span class="n">executor</span><span class="o">.</span><span class="n">execute</span><span class="p">(</span><span class="n">request</span><span class="p">,</span> <span class="n">AgentRuntimeContext</span><span class="p">(</span><span class="n">run_id</span><span class="o">=</span><span class="n">run</span><span class="o">.</span><span class="n">id</span><span class="p">,</span> <span class="o">...</span><span class="p">))</span>
+</code></pre></div>
+
+<p>为什么非要先落库？因为校验时要回答一个问题：<strong>这次回复里提到的订单，本次 Run 到底查没查过？</strong> 工具调用在写库时会带上 <code>run_id</code>，校验器按 <code>run_id</code> 把本次的工具快照读回来。如果先执行再建 Run，工具调用就没有归属，证据链断在第一步。</p>
+<p>有了证据链，才谈得上三层校验。</p>
+<h2 id="_1">第一层：契约——先让模型没法输出自由文本</h2>
+<p>自由文本没法被程序判定真假。第一件事是把输出压成固定字段：</p>
+<div class="codehilite"><pre><span></span><code><span class="k">class</span><span class="w"> </span><span class="nc">AgentOutput</span><span class="p">(</span><span class="n">BaseModel</span><span class="p">):</span>
+    <span class="n">reply_type</span><span class="p">:</span> <span class="n">ReplyType</span>                     <span class="c1"># ANSWER / CLARIFY / DECLINE / REQUEST_HANDOFF</span>
+    <span class="n">reply_content</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span><span class="n">min_length</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span> <span class="n">max_length</span><span class="o">=</span><span class="mi">4000</span><span class="p">)</span>
+    <span class="n">handoff_request</span><span class="p">:</span> <span class="n">HandoffRequest</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="n">page_action_request</span><span class="p">:</span> <span class="n">PageActionRequest</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+
+    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">validate_output_fields</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
+        <span class="n">is_handoff</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">reply_type</span> <span class="o">==</span> <span class="n">ReplyType</span><span class="o">.</span><span class="n">REQUEST_HANDOFF</span>
+        <span class="k">if</span> <span class="n">is_handoff</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">handoff_request</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"REQUEST_HANDOFF 必须提供 handoff_request"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">is_handoff</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">handoff_request</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"只有 REQUEST_HANDOFF 可以提供 handoff_request"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">page_action_request</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">reply_type</span> <span class="o">!=</span> <span class="n">ReplyType</span><span class="o">.</span><span class="n">ANSWER</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"只有 ANSWER 可以提供 page_action_request"</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span>
+</code></pre></div>
+
+<p>两层保险：<code>create_agent(response_format=ToolStrategy(AgentOutput))</code> 让模型在生成阶段就按 schema 出，<code>normalize_output</code> 再校验一遍。第二遍挡的是字段缺失、类型错误、字段组合非法——这类错误模型看得到原因，<strong>自己就能改</strong>，所以归为「可纠正」。</p>
+<p><code>PageActionRequest</code> 还加了 <code>extra="forbid"</code>：多给一个字段直接拒，不给模型发挥空间。</p>
+<h2 id="_2">第二层：事实——每个业务事实都要在证据里出现</h2>
+<p>这一层是整套设计的核心。做法拆成两步：先从回复里抽出「业务事实」，再去工具证据里找等价项。</p>
+<div class="codehilite"><pre><span></span><code><span class="k">class</span><span class="w"> </span><span class="nc">FactExtractor</span><span class="p">:</span>
+    <span class="n">resource_id_pattern</span> <span class="o">=</span> <span class="n">re</span><span class="o">.</span><span class="n">compile</span><span class="p">(</span><span class="sa">r</span><span class="s2">"\b(?:ORDER|PRODUCT|AS)[_-][A-Z0-9_-]+\b"</span><span class="p">,</span> <span class="n">re</span><span class="o">.</span><span class="n">IGNORECASE</span><span class="p">)</span>
+    <span class="n">labeled_number_pattern</span> <span class="o">=</span> <span class="n">re</span><span class="o">.</span><span class="n">compile</span><span class="p">(</span>
+        <span class="sa">r</span><span class="s2">"(?:金额|总价|价格|库存|数量)(?:为|是|有|剩余|还剩|：|:)?\s*[¥￥]?\s*(\d+(?:\.\d+)?)"</span>
+    <span class="p">)</span>
+    <span class="n">unit_number_pattern</span> <span class="o">=</span> <span class="n">re</span><span class="o">.</span><span class="n">compile</span><span class="p">(</span>
+        <span class="sa">r</span><span class="s2">"(?:[¥￥]\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:元|件|个|台|套))"</span>
+    <span class="p">)</span>
+</code></pre></div>
+
+<p>三类：<strong>编号</strong>（订单号、商品号、售后单号）、<strong>数字</strong>（金额、价格、库存、数量）、<strong>状态</strong>（已发货、运输中这类 12 个受支持的状态词）。</p>
+<p>然后遍历本次 Run <strong>成功</strong>的工具调用，把 <code>arguments</code> 和 <code>result["data"]</code> 里的标量递归收进证据集：</p>
+<div class="codehilite"><pre><span></span><code><span class="k">for</span> <span class="n">tool_call</span> <span class="ow">in</span> <span class="n">successful_tool_calls</span><span class="p">:</span>
+    <span class="k">for</span> <span class="n">source</span> <span class="ow">in</span> <span class="p">(</span><span class="n">tool_call</span><span class="o">.</span><span class="n">arguments</span><span class="p">,</span> <span class="n">tool_call</span><span class="o">.</span><span class="n">result</span><span class="p">[</span><span class="s2">"data"</span><span class="p">]):</span>
+        <span class="k">for</span> <span class="n">scalar</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_iter_scalars</span><span class="p">(</span><span class="n">source</span><span class="p">):</span>   <span class="c1"># dict / list 递归到底</span>
+            <span class="n">normalized_sources</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_normalize_text</span><span class="p">(</span><span class="n">scalar</span><span class="p">))</span>
+            <span class="n">decimal_value</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_to_decimal</span><span class="p">(</span><span class="n">scalar</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">decimal_value</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="n">source_decimals</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">decimal_value</span><span class="p">)</span>
+</code></pre></div>
+
+<p>比对时踩过三个坑，每个都有对应处理：</p>
+<table>
+<thead>
+<tr>
+<th>坑</th>
+<th>现象</th>
+<th>处理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>数值格式</td>
+<td>回复写 <code>399</code>，接口返回 <code>399.0</code></td>
+<td>统一转 <code>Decimal</code> 比较，不用字符串</td>
+</tr>
+<tr>
+<td>全角/大小写/连字符</td>
+<td><code>ｏｒｄｅｒ－１００１</code> vs <code>ORDER-1001</code></td>
+<td>NFKC 归一化 + <code>casefold()</code> + <code>-</code> 换 <code>_</code></td>
+</tr>
+<tr>
+<td>中英状态</td>
+<td>模型说「已发货」，接口返回 <code>shipped</code></td>
+<td>12 条中文标签 ↔ 状态码双匹配</td>
+</tr>
+</tbody>
+</table>
+<p>只要有一条事实找不到证据，就抛出带具体值的错误：</p>
+<div class="codehilite"><pre><span></span><code>UNSUPPORTED_FACT: 回复中的业务事实缺少工具支持：ORDER_2024_8891、2399.00
+</code></pre></div>
+
+<p><strong>这里有个容易被忽略的取舍</strong>：证据只来自本次 Run 的成功调用。所以如果用户问「我上次那个订单怎么样了」，模型直接把历史对话里的订单号复述出来，会被判成编造——它必须本轮重新 <code>get_order</code> 一次。</p>
+<p>听上去很笨，但这正是想要的：宁多万一次工具调用，也不用上一轮的旧数据当真。旧数据可能已经变了，比如订单刚好在这一分钟发了货。</p>
+<h2 id="_3">第三层：动作——跳转链接由服务端拼，不由模型给</h2>
+<p>模型最常见的越权是「顺手给个链接」：<code>/me/orders/ORDER_2024_8891</code>，看起来完全合理，但订单号可能是它拼的，路径格式也可能不对。</p>
+<p>所以页面动作只接受<strong>意图</strong>，不接受 URL：</p>
+<div class="codehilite"><pre><span></span><code><span class="k">class</span><span class="w"> </span><span class="nc">PageActionRequest</span><span class="p">(</span><span class="n">BaseModel</span><span class="p">):</span>
+    <span class="n">model_config</span> <span class="o">=</span> <span class="n">ConfigDict</span><span class="p">(</span><span class="n">extra</span><span class="o">=</span><span class="s2">"forbid"</span><span class="p">)</span>
+    <span class="n">action_code</span><span class="p">:</span> <span class="n">ActionCode</span>          <span class="c1"># 只能从白名单里选</span>
+    <span class="n">resource_id</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>   <span class="c1"># 订单列表页不许带，具体动作必须带</span>
+
+<span class="k">class</span><span class="w"> </span><span class="nc">PageActionValidator</span><span class="p">:</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">validate</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">request</span><span class="p">,</span> <span class="n">tool_calls</span><span class="p">):</span>
+        <span class="n">definition</span> <span class="o">=</span> <span class="n">ACTION_CATALOG</span><span class="o">.</span><span class="n">get_definition</span><span class="p">(</span><span class="n">request</span><span class="o">.</span><span class="n">action_code</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">definition</span><span class="o">.</span><span class="n">resource_type</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">definition</span><span class="o">.</span><span class="n">build</span><span class="p">()</span>            <span class="c1"># 如「查看我的订单」，无参数</span>
+
+        <span class="n">resource_id</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_normalize_resource_id</span><span class="p">(</span><span class="n">request</span><span class="o">.</span><span class="n">resource_id</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_require_verified_order</span><span class="p">(</span><span class="n">resource_id</span><span class="p">,</span> <span class="n">tool_calls</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">definition</span><span class="o">.</span><span class="n">build</span><span class="p">(</span><span class="n">resource_id</span><span class="p">)</span>     <span class="c1"># href 由服务端模板拼</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_require_verified_order</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">resource_id</span><span class="p">,</span> <span class="n">tool_calls</span><span class="p">):</span>
+        <span class="n">has_verified</span> <span class="o">=</span> <span class="nb">any</span><span class="p">(</span>
+            <span class="n">c</span><span class="o">.</span><span class="n">tool_name</span> <span class="o">==</span> <span class="s2">"get_order"</span> <span class="ow">and</span> <span class="n">c</span><span class="o">.</span><span class="n">success</span> <span class="ow">is</span> <span class="kc">True</span>
+            <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_normalize_resource_id</span><span class="p">(</span><span class="n">c</span><span class="o">.</span><span class="n">arguments</span><span class="p">[</span><span class="s2">"order_id"</span><span class="p">])</span> <span class="o">==</span> <span class="n">resource_id</span>
+            <span class="k">for</span> <span class="n">c</span> <span class="ow">in</span> <span class="n">tool_calls</span>
+        <span class="p">)</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">has_verified</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="n">PageActionValidationError</span><span class="p">(</span>
+                <span class="n">CorrectableErrorCode</span><span class="o">.</span><span class="n">UNVERIFIED_ACTION_RESOURCE</span><span class="p">,</span>
+                <span class="sa">f</span><span class="s2">"页面动作引用的订单未经工具确认：</span><span class="si">{</span><span class="n">resource_id</span><span class="si">}</span><span class="s2">"</span>
+            <span class="p">)</span>
+</code></pre></div>
+
+<p>要点有三：动作编码走白名单；引用具体订单必须先在本轮成功查过<strong>同一个</strong>订单号；<code>href</code> 由 <code>path_template.format(resource_id=quote(...))</code> 生成，模型给不出任意路径。</p>
+<h2 id="_4">失败时不看模型说什么</h2>
+<p>还有一种情况：业务接口全挂了。这时候模型往往会「善意地」补一句「您的订单正在派送中」——它没有任何依据，纯属填空。</p>
+<p>所以校验器里有一条前置分支：</p>
+<div class="codehilite"><pre><span></span><code><span class="n">business_calls</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_business_calls</span><span class="p">(</span><span class="n">tool_calls</span><span class="p">)</span>
+<span class="n">successful</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_successful_calls</span><span class="p">(</span><span class="n">business_calls</span><span class="p">)</span>
+
+<span class="k">if</span> <span class="n">business_calls</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">successful</span><span class="p">:</span>
+    <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_build_failure_reply</span><span class="p">(</span><span class="n">output</span><span class="p">,</span> <span class="n">business_calls</span><span class="p">)</span>
+</code></pre></div>
+
+<ul>
+<li>全部是业务失败（接口正常返回「订单不存在」之类）→ 直接用服务端最后一条业务消息，<code>reply_type=ANSWER</code>；</li>
+<li>混有服务失败或契约失败 → 统一话术 + <code>DECLINE</code>；</li>
+<li>两种情况都会<strong>清空</strong> <code>handoff_request</code> 和 <code>page_action_request</code>——模型在这个状态下提的任何附加动作都不可信。</li>
+</ul>
+<h2 id="_5">纠错循环：给它两次机会，但只在能改的时候</h2>
+<p>校验不过不等于这次对话失败。错误分两类：</p>
+<div class="codehilite"><pre><span></span><code><span class="k">class</span><span class="w"> </span><span class="nc">CorrectableErrorCode</span><span class="p">(</span><span class="n">StrEnum</span><span class="p">):</span>
+    <span class="n">MODEL_OUTPUT_INVALID</span> <span class="o">=</span> <span class="s2">"MODEL_OUTPUT_INVALID"</span>              <span class="c1"># 结构不对</span>
+    <span class="n">UNSUPPORTED_FACT</span> <span class="o">=</span> <span class="s2">"UNSUPPORTED_FACT"</span>                      <span class="c1"># 有事实没依据</span>
+    <span class="n">UNVERIFIED_ACTION_RESOURCE</span> <span class="o">=</span> <span class="s2">"UNVERIFIED_ACTION_RESOURCE"</span>  <span class="c1"># 动作引用了没查过的订单</span>
+
+<span class="k">class</span><span class="w"> </span><span class="nc">TerminalErrorCode</span><span class="p">(</span><span class="n">StrEnum</span><span class="p">):</span>
+    <span class="n">MODEL_CALL_FAILED</span> <span class="o">=</span> <span class="s2">"MODEL_CALL_FAILED"</span>
+    <span class="n">OUTPUT_VALIDATION_FAILED</span> <span class="o">=</span> <span class="s2">"OUTPUT_VALIDATION_FAILED"</span>
+    <span class="n">AGENT_EXECUTION_FAILED</span> <span class="o">=</span> <span class="s2">"AGENT_EXECUTION_FAILED"</span>
+</code></pre></div>
+
+<p>可纠正的进重试，次数上限 2 次（含首次调用）。重试时<strong>保留上一轮的完整消息轨迹</strong>，再追加一条纠错提示：</p>
+<div class="codehilite"><pre><span></span><code><span class="n">current_messages</span> <span class="o">=</span> <span class="p">[</span>
+    <span class="o">*</span><span class="n">raw_output</span><span class="p">[</span><span class="s2">"messages"</span><span class="p">],</span>          <span class="c1"># 不保留轨迹，模型不知道自己上一轮说了什么</span>
+    <span class="n">SystemMessage</span><span class="p">(</span><span class="n">content</span><span class="o">=</span><span class="p">(</span>
+        <span class="sa">f</span><span class="s2">"上一次最终回复未通过服务端校验：</span><span class="si">{</span><span class="n">error</span><span class="si">}</span><span class="s2">。"</span>
+        <span class="s2">"请仅根据成功工具结果重新生成回复；"</span>
+        <span class="s2">"无法确认的业务事实不要回答，未经工具确认的业务对象不要生成页面动作。"</span>
+    <span class="p">)),</span>
+<span class="p">]</span>
+</code></pre></div>
+
+<p>还有一个例外：<strong>工具调用超过 8 次，不纠错</strong>。<code>ToolCallLimitMiddleware(run_limit=8, exit_behavior="error")</code> 触发后直接返回固定拒绝话术。因为能让它调 8 次工具的场景，再给一次机会只会更贵。</p>
+<h2 id="_6">状态落在哪：五个终态</h2>
+<p>结果映射成状态写回 <code>AgentRun</code>，这是两个服务之间的契约：</p>
+<table>
+<thead>
+<tr>
+<th>回复类型</th>
+<th>条件</th>
+<th>状态</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ANSWER</code></td>
+<td>带服务端校验过的 <code>page_action</code></td>
+<td><code>DECISION_PREPARED</code>（等用户确认）</td>
+</tr>
+<tr>
+<td><code>ANSWER</code></td>
+<td>无动作</td>
+<td><code>COMPLETED</code></td>
+</tr>
+<tr>
+<td><code>CLARIFY</code> / <code>DECLINE</code></td>
+<td>—</td>
+<td><code>COMPLETED</code></td>
+</tr>
+<tr>
+<td><code>REQUEST_HANDOFF</code></td>
+<td>—</td>
+<td><code>HANDED_OFF</code></td>
+</tr>
+<tr>
+<td>执行失败</td>
+<td>不可纠正或超限</td>
+<td><code>FAILED</code></td>
+</tr>
+</tbody>
+</table>
+<p>外加一个 <code>SUPERSEDED</code>：用户的话还没答完又发了一条，<code>customer-service</code> 会把这一轮标成 <code>SUPERSEDED</code>，结果作废不推送。</p>
+<div class="codehilite"><pre><span></span><code><span class="k">if</span> <span class="n">turn</span><span class="o">.</span><span class="n">snapshot_revision</span> <span class="o">!=</span> <span class="n">conversation</span><span class="o">.</span><span class="n">input_revision</span><span class="p">:</span>
+    <span class="n">turn_service</span><span class="o">.</span><span class="n">mark_superseded</span><span class="p">(</span><span class="n">turn</span><span class="p">)</span>   <span class="c1"># 本轮作答已过时</span>
+</code></pre></div>
+
+<p>判断依据是 <code>input_revision</code> 快照：领取轮次时记下当时的版本号，AI 返回时再比一次。中间用户又发了消息，版本号变了，这一轮的结果就丢掉——不然会出现「旧问题的答案覆盖新问题」这种很难复现的 bug。</p>
+<h2 id="_7">这套东西管不到什么</h2>
+<p>说清楚边界，比吹它管用更重要：</p>
+<ol>
+<li><strong>只覆盖三类事实</strong>。正则抽的是编号、金额、状态，形容词和承诺管不住。「明天中午前一定到」这种没有一个字段能比对，只能靠话术约束和 <code>DECLINE</code> 兜底。</li>
+<li><strong>事实对 ≠ 业务对</strong>。工具返回的数据本身就是错的，校验会把错误数据当成真相。校验保证「模型没编」，不保证「上游没错」。</li>
+<li><strong>只适合有确定性工具的场景</strong>。开放式知识问答没有可核对的证据集，硬套只会全部判失败。</li>
+<li><strong>有成本</strong>。每次 Run 多一次工具快照查询 + 一次全量事实比对；两次纠错意味着最多 3 次模型调用，延迟和 token 都翻倍。所以项目里专门记了 <code>token_usage</code> 和 <code>latency_ms</code>，这笔账要能算出来。</li>
+</ol>
+<h2 id="_8">一句话总结</h2>
+<p><strong>契约让输出可判定，事实让数据可追溯，动作让跳转可控；能改就重试，改不了就降级。</strong></p>
+<p>宁可回一句「暂时查不到，请稍后重试」，也不要回一句格式完美、数字具体、但全是编的答案——前者用户会再问一次，后者用户会去投诉。</p></div>
+</article>
+<aside class="toc-wrap"><div class="toc-title">目录</div><div class="toc">
+<ul>
+<li><a href="#run">先看一次 Run 的顺序</a></li>
+<li><a href="#_1">第一层：契约——先让模型没法输出自由文本</a></li>
+<li><a href="#_2">第二层：事实——每个业务事实都要在证据里出现</a></li>
+<li><a href="#_3">第三层：动作——跳转链接由服务端拼，不由模型给</a></li>
+<li><a href="#_4">失败时不看模型说什么</a></li>
+<li><a href="#_5">纠错循环：给它两次机会，但只在能改的时候</a></li>
+<li><a href="#_6">状态落在哪：五个终态</a></li>
+<li><a href="#_7">这套东西管不到什么</a></li>
+<li><a href="#_8">一句话总结</a></li>
+</ul>
+</div>
+</aside>
+<button id="to-top" class="to-top" aria-label="回到顶部" title="回到顶部">↑</button>
+</main>
+
+<footer>
+  <p>© 2026 甲乙的技术笔记<span class="sep">·</span><a href="/feed.xml">RSS</a></p>
+</footer>
+
+<script>
+/* 明暗主题切换（记忆偏好） */
+(function () {
+  var btn = document.getElementById('theme-toggle');
+  if (!btn) return;
+  btn.addEventListener('click', function () {
+    var cur = document.documentElement.getAttribute('data-theme') || 'light';
+    var next = cur === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    try { localStorage.setItem('theme', next); } catch (e) {}
+  });
+})();
+
+/* 回到顶部：滚动超过一屏才出现 */
+(function () {
+  var b = document.getElementById('to-top');
+  if (!b) return;
+  var ticking = false;
+  function update() {
+    b.classList.toggle('show', window.scrollY > 520);
+    ticking = false;
+  }
+  window.addEventListener('scroll', function () {
+    if (!ticking) { ticking = true; requestAnimationFrame(update); }
+  }, { passive: true });
+  update();
+  b.addEventListener('click', function () {
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  });
+})();
+</script>
+
+</body>
+</html>

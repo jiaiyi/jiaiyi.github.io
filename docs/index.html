@@ -54,6 +54,18 @@
 <section class="post-list">
 <article class="card">
   <div class="card-meta">
+    <time>2026-12-01</time>
+    <span class="tags"><span class="tag">Agent</span><span class="tag">LangChain</span><span class="tag">幻觉</span><span class="tag">客服系统</span><span class="tag">AI</span></span>
+  </div>
+  <h2><a href="posts/agent-output-validation.html">模型说「已帮您查到订单」，怎么证明它没编：三层出站校验</a></h2>
+  <div class="card-summary"><p>做电商客服 Agent，最贵的错误不是「答不上来」，而是<strong>答得特别像真的</strong>：订单号编一个、物流状态编一个、退款金额编一个，格式全对，用户信了，然后去投诉。</p>
+<p>这类错误在提示词层面基本无解。你写「不要编造订单信息」，模型会理解成「尽量不要」，而它自己并不知道哪句是编的——在它的视角里，上下文里出现过的就是「事实」。</p>
+<p>所以真正管用的是<strong>出站校验</strong>：模型生成完，先别发给用户，拿本次运行留下的工具调用记录去逐条对账。对不上就让它重写，重写还不对就降级成「查不到」，绝不把没有依据的内容发出去。</p>
+<p>这是我最近做的电商客服项目（<code>xiaoer</code>）里最值得写的一块。它由两个服务组成：<code>customer-service</code> 管会话、轮次和消息合并，<code>ai-service</code> 管 Agent 执行，一次对话就是一次 <strong>Agent Run</strong>。</p></div>
+</article>
+
+<article class="card">
+  <div class="card-meta">
     <time>2026-11-12</time>
     <span class="tags"><span class="tag">LangGraph</span><span class="tag">RAG</span><span class="tag">Agent</span><span class="tag">架构</span></span>
   </div>
